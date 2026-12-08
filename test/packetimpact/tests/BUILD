@@ -239,6 +239,17 @@ packetimpact_testbench(
 )
 
 packetimpact_testbench(
+    name = "tcp_short_write_push",
+    srcs = ["tcp_short_write_push_test.go"],
+    deps = [
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/seqnum",
+        "//test/packetimpact/testbench",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+packetimpact_testbench(
     name = "tcp_handshake_window_size",
     srcs = ["tcp_handshake_window_size_test.go"],
     deps = [

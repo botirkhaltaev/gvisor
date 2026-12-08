@@ -255,6 +255,9 @@ ALL_TESTS = [
         name = "tcp_cork_mss",
     ),
     PacketimpactTestInfo(
+        name = "tcp_short_write_push",
+    ),
+    PacketimpactTestInfo(
         name = "tcp_handshake_window_size",
     ),
     PacketimpactTestInfo(

@@ -453,7 +453,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 	// Since we likely reduced the number of outstanding packets, we may be
 	// ready to send some more.
 	s.updateWriteNext(nextSeg)
-	s.sendData()
+	s.sendData(holdPartial)
 }
 
 // sendAck sends an ACK segment.
@@ -712,7 +712,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 		return &tcpip.ErrTimeout{}
 	}
 
-	s.sendData()
+	s.sendData(holdPartial)
 
 	return nil
 }
@@ -867,12 +867,25 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
 	return s4, nil, true
 }
 
+// partialPolicy says whether Nagle's algorithm and TCP_CORK may hold a partial
+// segment of new data.
+type partialPolicy int
+
+const (
+	// holdPartial lets Nagle's algorithm and TCP_CORK hold a partial segment.
+	holdPartial partialPolicy = iota
+
+	// pushPartial sends a partial segment that Nagle's algorithm or TCP_CORK
+	// would hold.
+	pushPartial
+)
+
 // maybeSendSegment tries to send the specified segment and either coalesces
 // other segments into this one or splits the specified segment based on the
 // lower of the specified limit value or the receivers window size specified by
 // end.
 // +checklocks:s.ep.mu
-func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
+func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value, partial partialPolicy) (sent bool) {
 	// We abuse the flags field to determine if we have already
 	// assigned a sequence number to this segment.
 	newData := !s.isAssignedSequenceNumber(seg)
@@ -904,7 +917,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 				s.writeList.Remove(nSeg)
 				nSeg.DecRef()
 			}
-			if !nextTooBig {
+			if !nextTooBig && partial == holdPartial {
 				nagle := s.Outstanding > 0 && s.ep.ops.GetDelayOption() &&
 					s.SndUna.LessThan(s.smallSegmentEnd) && !s.SndNxt.LessThan(s.smallSegmentEnd)
 				cork := s.ep.ops.GetCorkOption()
@@ -1014,6 +1027,11 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 
 		if newData {
 			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
+			if partial == pushPartial {
+				// The held data is sent now, so it does not need the cork timer.
+				s.startCork = false
+				s.corkTimer.disable()
+			}
 		}
 		if seg.payloadSize() > available {
 			// A negative value causes splitSeg to panic anyways, so just panic
@@ -1134,7 +1152,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 // when the send window opens up.
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
-func (s *sender) sendData() {
+func (s *sender) sendData(partial partialPolicy) {
 	limit := s.MaxPayloadSize
 	if s.gso {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
@@ -1165,7 +1183,7 @@ func (s *sender) sendData() {
 			s.updateWriteNext(seg.Next())
 			continue
 		}
-		if sent := s.maybeSendSegment(seg, limit, end); !sent {
+		if sent := s.maybeSendSegment(seg, limit, end, partial); !sent {
 			break
 		}
 		dataSent = true
@@ -1835,7 +1853,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// that the window opened up, or the congestion window was inflated due
 	// to a duplicate ack during fast recovery. This will also re-enable
 	// the retransmit timer if needed.
-	s.sendData()
+	s.sendData(holdPartial)
 }
 
 // sendSegment sends the specified segment.
@@ -1992,6 +2010,6 @@ func (s *sender) corkTimerExpired() tcpip.Error {
 	seg.sequenceNumber = s.SndNxt
 	seg.flags = header.TCPFlagAck | header.TCPFlagPsh
 	// Drain all the segments.
-	s.sendData()
+	s.sendData(holdPartial)
 	return nil
 }

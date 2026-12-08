@@ -1733,6 +1733,8 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	e.LockUser()
 	defer e.UnlockUser()
 
+	want := p.Len()
+
 	// Return if either we didn't queue anything or if an error occurred while
 	// attempting to queue data.
 	nextSeg, n, err := e.queueSegment(p, opts)
@@ -1740,7 +1742,13 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		return 0, err
 	}
 
-	e.sendData(nextSeg)
+	// When the send buffer cannot take all of the data, do not hold a partial
+	// segment of the queued data for Nagle's algorithm or TCP_CORK.
+	partial := holdPartial
+	if n < want {
+		partial = pushPartial
+	}
+	e.sendData(nextSeg, partial)
 	return int64(n), nil
 }
 
@@ -1857,7 +1865,7 @@ func (e *Endpoint) OnDelayOptionSet(v bool) {
 		defer e.UnlockUser()
 		// Handle delayed data.
 		if e.EndpointState().connected() {
-			e.sendData(nil /* next */)
+			e.sendData(nil /* next */, holdPartial)
 		}
 	}
 }
@@ -1875,7 +1883,7 @@ func (e *Endpoint) OnCorkOptionSet(v bool) {
 		}
 		// Handle the corked data.
 		if e.EndpointState().connected() {
-			e.sendData(nil /* next */)
+			e.sendData(nil /* next */, holdPartial)
 		}
 	}
 }
@@ -2753,7 +2761,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			e.sndQueueInfo.sndQueueMu.Unlock()
 
 			// Drain the send queue.
-			e.sendData(s)
+			e.sendData(s, holdPartial)
 
 			// Mark send side as closed.
 			e.snd.Closed = true
