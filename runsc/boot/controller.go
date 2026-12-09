@@ -387,24 +387,24 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
-	cm.l.saveMu.Lock()
+	cm.l.lockFullCheckpoint()
 	cm.l.mu.Lock()
 	cu := cleanup.Make(cm.l.mu.Unlock)
 	defer cu.Clean()
 
 	if state := cm.l.currentState(); state != created {
-		cm.l.saveMu.Unlock()
+		cm.l.unlockFullCheckpoint()
 		return fmt.Errorf("cannot start restore in state=%s: %w", state, linuxerr.EBUSY)
 	}
 	cm.l.pauseMu.Lock()
 	if cm.l.externalPauseCount != 0 {
 		cm.l.pauseMu.Unlock()
-		cm.l.saveMu.Unlock()
+		cm.l.unlockFullCheckpoint()
 		return errors.New("cannot restore a paused sandbox")
 	}
 	cm.l.setStateLocked(restoringUnstarted)
 	cm.l.pauseMu.Unlock()
-	cm.l.saveMu.Unlock()
+	cm.l.unlockFullCheckpoint()
 	defer func() {
 		if retErr != nil {
 			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
@@ -771,8 +771,8 @@ func (cm *containerManager) Resume(_, _ *struct{}) error {
 	if !cleanupPending {
 		return nil
 	}
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
+	l.lockFullCheckpoint()
+	defer l.unlockFullCheckpoint()
 	defer l.stopIfKilled()
 	return l.runPostResume()
 }
@@ -1011,6 +1011,16 @@ func (cm *containerManager) ContainerRuntimeState(cid *string, state *sentryapi.
 //
 // +checklocksexclude:cm.l.k.fsSaveMu
 func (cm *containerManager) FSSave(args *sentryapi.FSSaveArgs, _ *struct{}) error {
+	cm.l.fsSaveMu.RLock()
+	defer cm.l.fsSaveMu.RUnlock()
+	if cm.l.currentState().blocksFSSave() {
+		return fmt.Errorf("sandbox restore is in progress: %w", linuxerr.EBUSY)
+	}
+	if cm.l.k.TaskSet().IsExiting() {
+		err := fmt.Errorf("cannot save the filesystem of an exiting sandbox: %w", linuxerr.ESRCH)
+		cm.l.k.SignalAllFSSaveWaiters(err)
+		return err
+	}
 	log.Debugf("containerManager.FSSave")
 	kopts, err := convertToKernelFSSaveOpts(args)
 	if err != nil {
@@ -1043,7 +1053,7 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 	state := cm.l.currentState()
 	cm.l.mu.Unlock()
 	switch state {
-	case started, restoringStarted, restoringReady, restored:
+	case started, restoringStarted, restoringHook, restoringReady, restored:
 		log.Warningf("SetNetworkArgs called after sandbox started (state=%s), ignoring", state)
 		return nil
 	}

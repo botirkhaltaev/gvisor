@@ -26,7 +26,7 @@ import (
 )
 
 func TestCheckpointDoesNotReplaceRestoreNotification(t *testing.T) {
-	l := &Loader{k: &kernel.Kernel{}, state: atomicbitops.FromUint32(uint32(restoringStarted))}
+	l := &Loader{k: &kernel.Kernel{}, state: atomicbitops.FromUint32(uint32(restoringHook))}
 	// Invalid output options would notify guest waiters if conversion happened
 	// before admission, obscuring the notification for this restore.
 	if err := l.save(&controlapi.SaveOpts{}); !errors.Is(err, linuxerr.EBUSY) {

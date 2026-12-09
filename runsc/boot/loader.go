@@ -178,6 +178,9 @@ const (
 	// restoringStarted indicates that the restored kernel is running and
 	// post-restore work has exclusive access for device preparation.
 	restoringStarted
+	// restoringHook allows filesystem checkpoints while the restored
+	// application's hook runs.
+	restoringHook
 	// restoringReady allows checkpoints and OCI pause while background
 	// page loading finishes.
 	restoringReady
@@ -198,6 +201,8 @@ func (s loaderState) String() string {
 		return "restoringUnstarted"
 	case restoringStarted:
 		return "restoringStarted"
+	case restoringHook:
+		return "restoringHook"
 	case restoringReady:
 		return "restoringReady"
 	case restoreFailed:
@@ -211,7 +216,7 @@ func (s loaderState) String() string {
 
 func (s loaderState) restoreInProgress() bool {
 	switch s {
-	case restoringUnstarted, restoringStarted, restoringReady:
+	case restoringUnstarted, restoringStarted, restoringHook, restoringReady:
 		return true
 	default:
 		return false
@@ -220,6 +225,10 @@ func (s loaderState) restoreInProgress() bool {
 
 func (s loaderState) blocksCheckpoint() bool {
 	return s == restoreFailed || (s.restoreInProgress() && s != restoringReady)
+}
+
+func (s loaderState) blocksFSSave() bool {
+	return s != restoringHook && s.blocksCheckpoint()
 }
 
 func (l *Loader) currentState() loaderState {
@@ -331,8 +340,19 @@ type Loader struct {
 	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
 	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
 	//
-	// Lock order: saveMu is taken before mu and pauseMu.
+	// Lock order: saveMu is taken before fsSaveMu, mu, and pauseMu.
 	saveMu sync.CrossGoroutineMutex
+
+	// fsSaveGuestMu admits one workload-triggered filesystem checkpoint. It
+	// bounds the number of workers waiting for fsSaveMu during a full checkpoint.
+	//
+	// Lock order: fsSaveGuestMu is taken before fsSaveMu and mu.
+	fsSaveGuestMu sync.Mutex
+
+	// fsSaveMu excludes filesystem checkpoints during full checkpoint work and
+	// admission to restore. Filesystem checkpoints hold it for reading; their
+	// writes serialize under Kernel.extMu. Application hooks release it.
+	fsSaveMu sync.CrossGoroutineRWMutex
 
 	// checkpointState tracks the current full checkpoint. saveMu serializes
 	// attempts. Resume reads the phase to avoid waiting for a state write.
@@ -2354,7 +2374,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 			// Note that state=started means the root container has been started,
 			// but other containers may not have started yet.
 			return fmt.Errorf("container %q not started", cid)
-		case restoringStarted, restoringReady, restored:
+		case restoringStarted, restoringHook, restoringReady, restored:
 			// The container has restored, we *should* have found the init process...
 			return fmt.Errorf("could not find init process of restored container %q in state %q", cid, state)
 		case restoreFailed:

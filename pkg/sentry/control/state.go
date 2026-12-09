@@ -219,11 +219,11 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 
 // Save saves the running system with the given options. The first result
 // reports whether preparation must be resumed, even if saving fails.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resumeRequired bool, err error) {
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, runHook func(*kernel.SaveRestoreExecConfig, SaveRestoreExecMode) error) (resumeRequired bool, err error) {
 	// The configuration records a save hook that has completed. Each
 	// checkpoint resolves its own hook.
 	k.SaveRestoreExecConfig = nil
-	if err := preSave(k, execOpts); err != nil {
+	if err := preSave(k, execOpts, runHook); err != nil {
 		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
 	if err := preSaveCuda(k, saveOpts); err != nil {
@@ -233,7 +233,7 @@ func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, exec
 	return resumeRequired, saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts) error {
+func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts, runHook func(*kernel.SaveRestoreExecConfig, SaveRestoreExecMode) error) error {
 	config, err := saveRestoreExecConfig(k, execOpts)
 	if err != nil {
 		return fmt.Errorf("failed to configure save/restore binary: %w", err)
@@ -241,7 +241,7 @@ func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts) error {
 	if err := preSaveTPU(k); err != nil {
 		return err
 	}
-	if err := SaveRestoreExec(k, config, SaveRestoreExecSave); err != nil {
+	if err := runHook(config, SaveRestoreExecSave); err != nil {
 		return fmt.Errorf("failed to exec save/restore binary: %w", err)
 	}
 	k.SaveRestoreExecConfig = config
@@ -257,7 +257,7 @@ func hasCheckpointPreparation(k *kernel.Kernel) bool {
 // PostResume undoes recorded checkpoint preparation and kills the sandbox if
 // cleanup fails. It must run once per checkpoint and serialize with control API
 // pause transitions.
-func PostResume(k *kernel.Kernel) (err error) {
+func PostResume(k *kernel.Kernel, runHook func(*kernel.SaveRestoreExecConfig, SaveRestoreExecMode) error) (err error) {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke the save/restore binary on such a kernel.
@@ -275,7 +275,7 @@ func PostResume(k *kernel.Kernel) (err error) {
 		return err
 	}
 	if k.SaveRestoreExecConfig != nil {
-		if hookErr := SaveRestoreExec(k, k.SaveRestoreExecConfig, SaveRestoreExecResume); hookErr != nil {
+		if hookErr := runHook(k.SaveRestoreExecConfig, SaveRestoreExecResume); hookErr != nil {
 			err = fmt.Errorf("failed to wait for save/restore binary: %w", hookErr)
 		}
 	}
@@ -287,7 +287,7 @@ func PostResume(k *kernel.Kernel) (err error) {
 
 // PostRestore finishes restoring the kernel. Tasks must be unpaused so that
 // CUDA and application helpers can run.
-func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
+func PostRestore(k *kernel.Kernel, timeline *timing.Timeline, runHook func() error) error {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke cuda-checkpoint on such a kernel.
@@ -298,7 +298,7 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return err
 	}
 
-	if err := SaveRestoreExec(k, k.SaveRestoreExecConfig, SaveRestoreExecRestore); err != nil {
+	if err := runHook(); err != nil {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 

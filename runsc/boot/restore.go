@@ -127,7 +127,11 @@ func (l *Loader) SaveAsync() (err error) {
 	if !l.saveMu.TryLock() {
 		return l.guestCheckpointBusy()
 	}
-	lockCleanup := cleanup.Make(l.saveMu.Unlock)
+	if !l.fsSaveMu.TryLock() {
+		l.saveMu.Unlock()
+		return l.guestCheckpointBusy()
+	}
+	lockCleanup := cleanup.Make(l.unlockFullCheckpoint)
 	defer lockCleanup.Clean()
 
 	l.mu.Lock()
@@ -160,12 +164,12 @@ func (l *Loader) SaveAsync() (err error) {
 	}
 	l.saveFDs = nil
 
-	// Loader.saveLocked takes over the lock and the responsibility of calling
+	// Loader.saveLocked takes over the locks and the responsibility of calling
 	// OnCheckpointAttempt when it completes.
 	cu.Release()
 	lockCleanup.Release()
 	go func() {
-		_ = l.saveLocked(o) // +checklocksforce: SaveAsync transferred saveMu.
+		_ = l.saveLocked(o) // +checklocksforce: SaveAsync transferred both locks.
 	}()
 
 	return nil
@@ -764,7 +768,9 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	work := timeline.Fork("work")
 	go func() {
 		defer work.End()
-		postRestoreResult <- control.PostRestore(k, work)
+		postRestoreResult <- control.PostRestore(k, work, func() error {
+			return r.cm.l.runRestoreHook(k)
+		})
 	}()
 	if r.asyncMFLoader == nil {
 		pageLoadResult <- nil
@@ -936,9 +942,9 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 }
 
 func (l *Loader) save(o *controlapi.SaveOpts) error {
-	l.saveMu.Lock()
+	l.lockFullCheckpoint()
 	if l.currentState().blocksCheckpoint() {
-		l.saveMu.Unlock()
+		l.unlockFullCheckpoint()
 		return fmt.Errorf("cannot checkpoint during restore: %w", linuxerr.EBUSY)
 	}
 	if l.checkpointPhase() != checkpointIdle {
@@ -947,16 +953,17 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 		if len(o.SplitFSCheckpointPaths) > 0 {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		l.saveMu.Unlock()
+		l.unlockFullCheckpoint()
 		return err
 	}
 	return l.saveLocked(o)
 }
 
 // saveLocked converts the options and saves an admitted checkpoint. It takes
-// ownership of the checkpoint lock and releases it after completion.
+// ownership of the checkpoint locks and releases them after completion.
 //
 // +checklocksrelease:l.saveMu
+// +checklocksrelease:l.fsSaveMu
 func (l *Loader) saveLocked(o *controlapi.SaveOpts) error {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
@@ -964,7 +971,7 @@ func (l *Loader) saveLocked(o *controlapi.SaveOpts) error {
 		if len(o.SplitFSCheckpointPaths) > 0 {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		l.saveMu.Unlock()
+		l.unlockFullCheckpoint()
 		return err
 	}
 	defer saveOpts.Close()
@@ -976,18 +983,19 @@ func (l *Loader) saveLocked(o *controlapi.SaveOpts) error {
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
 	// Fully serialize save operations, including post-save cleanup. See
 	// Loader.saveMu.
-	l.saveMu.Lock()
+	l.lockFullCheckpoint()
 	if l.currentState().blocksCheckpoint() {
-		l.saveMu.Unlock()
+		l.unlockFullCheckpoint()
 		return fmt.Errorf("cannot checkpoint during restore: %w", linuxerr.EBUSY)
 	}
 	return l.saveWithOptsLocked(saveOpts, execOpts)
 }
 
 // saveWithOptsLocked saves the kernel with the given options. It takes
-// ownership of the checkpoint lock and releases it after completion.
+// ownership of the checkpoint locks and releases them after completion.
 //
 // +checklocksrelease:l.saveMu
+// +checklocksrelease:l.fsSaveMu
 func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
@@ -1002,7 +1010,7 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 		if postResume {
 			go l.postResume()
 		} else {
-			l.saveMu.Unlock()
+			l.unlockFullCheckpoint()
 		}
 	}()
 	if l.checkpointPhase() != checkpointIdle {
@@ -1050,7 +1058,7 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 
 	defer l.stopIfKilled()
 	l.setCheckpointPhase(checkpointSaving)
-	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts, l.runCheckpointHook)
 	if resumeRequired {
 		l.setCheckpointPhase(checkpointAwaitingResume)
 	} else {
@@ -1068,6 +1076,7 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 // An outstanding control API pause defers cleanup to the last Resume.
 //
 // +checklocks:l.saveMu
+// +checklocks:l.fsSaveMu
 func (l *Loader) runPostResume() error {
 	l.pauseMu.Lock()
 	defer l.pauseMu.Unlock()
@@ -1075,14 +1084,63 @@ func (l *Loader) runPostResume() error {
 		return nil
 	}
 	defer l.setCheckpointPhase(checkpointIdle)
-	return control.PostResume(l.k)
+	return control.PostResume(l.k, l.runCheckpointHook)
 }
 
-// postResume completes the checkpoint attempt and releases saveMu.
+// +checklocksacquire:l.saveMu
+// +checklocksacquire:l.fsSaveMu
+func (l *Loader) lockFullCheckpoint() {
+	l.saveMu.Lock()
+	l.fsSaveMu.Lock()
+}
+
+// +checklocksrelease:l.fsSaveMu
+// +checklocksrelease:l.saveMu
+func (l *Loader) unlockFullCheckpoint() {
+	l.fsSaveMu.Unlock()
+	l.saveMu.Unlock()
+}
+
+// +checklocks:l.fsSaveMu
+func (l *Loader) runCheckpointHook(config *kernel.SaveRestoreExecConfig, mode control.SaveRestoreExecMode) error {
+	if config == nil {
+		return nil
+	}
+	l.fsSaveMu.Unlock()
+	defer l.fsSaveMu.Lock()
+	return control.SaveRestoreExec(l.k, config, mode)
+}
+
+func (l *Loader) runRestoreHook(k *kernel.Kernel) error {
+	if k.SaveRestoreExecConfig == nil {
+		return nil
+	}
+	l.mu.Lock()
+	if state := l.currentState(); state != restoringStarted {
+		l.mu.Unlock()
+		return fmt.Errorf("cannot run restore hook in state %s", state)
+	}
+	l.setStateLocked(restoringHook)
+	l.mu.Unlock()
+	defer func() {
+		// Wait for the current filesystem checkpoint before closing admission.
+		l.fsSaveMu.Lock()
+		defer l.fsSaveMu.Unlock()
+		l.mu.Lock()
+		if l.currentState() == restoringHook {
+			l.setStateLocked(restoringStarted)
+		}
+		l.mu.Unlock()
+	}()
+	return control.SaveRestoreExec(k, k.SaveRestoreExecConfig, control.SaveRestoreExecRestore)
+}
+
+// postResume completes the checkpoint attempt and releases its locks.
 //
 // +checklocksrelease:l.saveMu
+// +checklocksrelease:l.fsSaveMu
 func (l *Loader) postResume() {
-	defer l.saveMu.Unlock()
+	defer l.unlockFullCheckpoint()
 	defer l.stopIfKilled()
 	l.k.OnCheckpointAttempt(l.runPostResume())
 }
