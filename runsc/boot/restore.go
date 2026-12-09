@@ -745,17 +745,34 @@ func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec
 	}
 }
 
+func (r *restorer) failPostRestore(k *kernel.Kernel, err error) {
+	log.Warningf("Killing the sandbox after restore failed: %v", err)
+	r.cm.onRestoreFailed(err)
+	k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	l := r.cm.l
+	// A pause may be waiting for guest I/O. Notify sandbox waiters first.
+	l.stopIfKilled()
+	// Release control API pauses after queuing SIGKILL so tasks can exit.
+	l.pauseMu.Lock()
+	if l.checkpointPhase() == checkpointSavingWithBorrowedPause {
+		// CUDA already released this stop. Cancel its return.
+		l.setCheckpointPhase(checkpointSaving)
+		if l.externalPauseCount > 0 {
+			l.externalPauseCount--
+		}
+	}
+	for l.externalPauseCount > 0 {
+		k.Unpause()
+		l.externalPauseCount--
+	}
+	l.pauseMu.Unlock()
+}
+
 func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer) {
 	defer timer.Log()
 	defer timeline.End()
 	timeline.Reached("scheduled")
 
-	fail := func(err error) {
-		r.cm.onRestoreFailed(err)
-		log.Warningf("Killing the sandbox after restore failed: %v", err)
-		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-		r.cm.l.stopIfKilled()
-	}
 	// PostRestore may wait for an application hook. Observe page loading
 	// independently so its failures are reported immediately.
 	// Both workers must be able to finish sending after a failure returns.
@@ -779,14 +796,14 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	case postRestoreErr = <-postRestoreResult:
 	case err := <-pageLoadResult:
 		if err != nil {
-			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+			r.failPostRestore(k, fmt.Errorf("async MemoryFile loading failed: %w", err))
 			return
 		}
 		pageLoadResult = nil
 		postRestoreErr = <-postRestoreResult
 	}
 	if postRestoreErr != nil {
-		fail(fmt.Errorf("post restore work failed: %w", postRestoreErr))
+		r.failPostRestore(k, fmt.Errorf("post restore work failed: %w", postRestoreErr))
 		return
 	}
 	timeline.Reached("post restore done")
@@ -807,7 +824,7 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 
 	if pageLoadResult != nil {
 		if err := <-pageLoadResult; err != nil {
-			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+			r.failPostRestore(k, fmt.Errorf("async MemoryFile loading failed: %w", err))
 			return
 		}
 	}
@@ -1050,7 +1067,7 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 
 	defer l.stopIfKilled()
 	l.setCheckpointPhase(checkpointSaving)
-	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts, l.unpauseForCUDA)
 	if resumeRequired {
 		l.setCheckpointPhase(checkpointAwaitingResume)
 	} else {
@@ -1085,6 +1102,37 @@ func (l *Loader) postResume() {
 	defer l.saveMu.Unlock()
 	defer l.stopIfKilled()
 	l.k.OnCheckpointAttempt(l.runPostResume())
+}
+
+// unpauseForCUDA temporarily releases the kernel pause so cuda-checkpoint can
+// run. Restore failure can cancel an outstanding control API pause.
+func (l *Loader) unpauseForCUDA() (cleanup.Cleanup, error) {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if l.currentState() == restoreFailed {
+		return cleanup.Cleanup{}, fmt.Errorf("cannot prepare CUDA checkpoint after restore failure")
+	}
+	if !l.k.IsPaused() {
+		return cleanup.Cleanup{}, nil
+	}
+	log.Infof("Unpausing kernel to execute cuda-checkpoint")
+	l.k.Unpause()
+	if l.k.IsPaused() {
+		l.k.Pause()
+		return cleanup.Cleanup{}, fmt.Errorf("kernel is double paused before checkpoint")
+	}
+	if l.externalPauseCount == 0 {
+		return cleanup.Make(l.k.Pause), nil
+	}
+	l.setCheckpointPhase(checkpointSavingWithBorrowedPause)
+	return cleanup.Make(func() {
+		l.pauseMu.Lock()
+		defer l.pauseMu.Unlock()
+		if l.checkpointPhase() == checkpointSavingWithBorrowedPause {
+			l.k.Pause()
+			l.setCheckpointPhase(checkpointSaving)
+		}
+	}), nil
 }
 
 func procFiles(conf *config.Config) []string {

@@ -219,14 +219,15 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 
 // Save saves the running system with the given options. The first result
 // reports whether preparation must be resumed, even if saving fails.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resumeRequired bool, err error) {
+// unpauseForCUDA temporarily releases a pause to run the CUDA helper.
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, unpauseForCUDA func() (cleanup.Cleanup, error)) (resumeRequired bool, err error) {
 	// The configuration records a save hook that has completed. Each
 	// checkpoint resolves its own hook.
 	k.SaveRestoreExecConfig = nil
 	if err := preSave(k, execOpts); err != nil {
 		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
-	if err := preSaveCuda(k, saveOpts); err != nil {
+	if err := preSaveCuda(k, saveOpts, unpauseForCUDA); err != nil {
 		return false, err
 	}
 	resumeRequired = saveOpts.Resume && hasCheckpointPreparation(k)

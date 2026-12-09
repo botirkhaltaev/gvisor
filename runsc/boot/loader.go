@@ -237,6 +237,9 @@ const (
 	checkpointIdle checkpointPhase = iota
 	checkpointSaving
 	checkpointAwaitingResume
+	// checkpointSavingWithBorrowedPause means the CUDA helper temporarily
+	// released one of the control pauses.
+	checkpointSavingWithBorrowedPause
 )
 
 func (l *Loader) checkpointPhase() checkpointPhase {
@@ -335,7 +338,7 @@ type Loader struct {
 	saveMu sync.CrossGoroutineMutex
 
 	// checkpointState tracks the current full checkpoint. saveMu serializes
-	// attempts. Resume reads the phase to avoid waiting for a state write.
+	// attempts. pauseMu protects borrowing and returning a control pause. Resume reads the phase to avoid waiting for a state write.
 	checkpointState atomicbitops.Uint32
 
 	// pauseMu serializes user-requested pause transitions with the decision to
