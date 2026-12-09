@@ -227,7 +227,7 @@ func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, exec
 		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
 	if err := preSaveCuda(k, saveOpts); err != nil {
-		return false, err
+		return hasCheckpointPreparation(k), err
 	}
 	resumeRequired = saveOpts.Resume && hasCheckpointPreparation(k)
 	return resumeRequired, saveOpts.Save(k.SupervisorContext(), k, w)
