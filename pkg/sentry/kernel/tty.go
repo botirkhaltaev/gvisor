@@ -122,10 +122,9 @@ func (tty *TTY) SignalForegroundProcessGroup(info *linux.SignalInfo) {
 	}
 }
 
-// CheckChange checks that the calling tash is allowed to read, write, or
-// change the state of the TTY.
-//
-// This corresponds to Linux drivers/tty/tty_io.c:tty_check_change().
+// CheckChange checks that the calling task is allowed to read, write, or
+// change the state of the TTY. Job control applies only if the TTY is the
+// controlling terminal of the caller.
 //
 // +checklocksexclude:tty.mu
 func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
@@ -149,8 +148,9 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 		return nil
 	}
 
-	// If we are the foreground process group, then the change is allowed.
-	if fgpg, _ := ttyTG.ForegroundProcessGroup(tty); pg == fgpg {
+	// If tty is not the controlling terminal of the task, or we are the
+	// foreground process group, then the change is allowed.
+	if fgpg, err := tg.ForegroundProcessGroup(tty); err != nil || pg == fgpg {
 		return nil
 	}
 
